@@ -1,4 +1,11 @@
+use axum::body::Body;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use clap::{Parser, Subcommand};
+use futures_util::StreamExt;
+use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -8,7 +15,8 @@ use std::mem::MaybeUninit;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -18,7 +26,12 @@ const PROTOCOL_VERSION: &str = "2.1";
 const DEVICE_ALIAS: &str = "LocalSend-CLI";
 const DEVICE_TYPE: &str = "HEADLESS";
 
-fn fingerprint() -> String {
+fn fingerprint_from_cert(cert_der: &[u8]) -> String {
+    let hash = Sha256::digest(cert_der);
+    hex::encode(&hash[..16])
+}
+
+fn random_fingerprint() -> String {
     let hash = Sha256::digest(Uuid::new_v4().as_bytes());
     hex::encode(&hash[..16])
 }
@@ -84,7 +97,9 @@ struct Device {
     port: u16,
     protocol: String,
     alias: String,
+    #[allow(dead_code)]
     version: String,
+    #[allow(dead_code)]
     device_type: String,
     #[allow(dead_code)]
     fingerprint: String,
@@ -120,6 +135,15 @@ enum Commands {
         /// Discovery timeout in seconds
         #[arg(short, long, default_value_t = 4)]
         timeout: u64,
+    },
+    /// Receive files from other devices
+    Receive {
+        /// Directory to save received files
+        #[arg(short, long, default_value = ".")]
+        dir: PathBuf,
+        /// Port to listen on
+        #[arg(short, long, default_value_t = DEFAULT_PORT)]
+        port: u16,
     },
 }
 
@@ -394,7 +418,7 @@ async fn discover_http(
 async fn discover_devices(timeout_secs: u64) -> Vec<Device> {
     println!("Discovering devices on LAN (waiting {timeout_secs}s)...");
     let devices = Arc::new(Mutex::new(HashMap::new()));
-    let fp = fingerprint();
+    let fp = random_fingerprint();
 
     discover_multicast(&fp, timeout_secs, devices.clone()).await;
 
@@ -411,7 +435,7 @@ async fn discover_devices(timeout_secs: u64) -> Vec<Device> {
 // --- File sending ---
 
 async fn send_file(device: &Device, file_path: &PathBuf) -> Result<(), String> {
-    let fp = fingerprint();
+    let fp = random_fingerprint();
 
     let metadata =
         std::fs::metadata(file_path).map_err(|e| format!("Cannot read file: {e}"))?;
@@ -535,6 +559,496 @@ async fn send_file(device: &Device, file_path: &PathBuf) -> Result<(), String> {
     }
 }
 
+// --- Receive server ---
+
+#[derive(Clone)]
+struct AppState {
+    fingerprint: String,
+    save_dir: PathBuf,
+    port: u16,
+    sessions: Arc<Mutex<HashMap<String, SessionState>>>,
+}
+
+struct SessionState {
+    files: HashMap<String, PendingFile>,
+    created_at: Instant,
+}
+
+struct PendingFile {
+    file_name: String,
+    token: String,
+    size: u64,
+    received: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IncomingPrepareUpload {
+    info: DeviceInfo,
+    files: HashMap<String, IncomingFileInfo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IncomingFileInfo {
+    #[allow(dead_code)]
+    id: String,
+    file_name: String,
+    size: u64,
+    #[allow(dead_code)]
+    file_type: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrepareUploadResponseBody {
+    session_id: String,
+    files: HashMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UploadParams {
+    session_id: String,
+    file_id: String,
+    token: String,
+}
+
+async fn handle_info(State(state): State<AppState>) -> Json<DeviceInfo> {
+    Json(DeviceInfo {
+        alias: DEVICE_ALIAS.to_string(),
+        version: PROTOCOL_VERSION.to_string(),
+        device_model: Some("CLI".to_string()),
+        device_type: Some(DEVICE_TYPE.to_string()),
+        fingerprint: state.fingerprint.clone(),
+        port: state.port,
+        protocol: "https".to_string(),
+        download: false,
+    })
+}
+
+async fn handle_prepare_upload(
+    State(state): State<AppState>,
+    Json(payload): Json<IncomingPrepareUpload>,
+) -> Result<Json<PrepareUploadResponseBody>, StatusCode> {
+    let session_id = Uuid::new_v4().to_string();
+    let mut file_tokens = HashMap::new();
+    let mut pending_files = HashMap::new();
+
+    let total_size: u64 = payload.files.values().map(|f| f.size).sum();
+    let file_count = payload.files.len();
+
+    println!(
+        "\nIncoming transfer from '{}': {} file(s), {} bytes total",
+        payload.info.alias, file_count, total_size
+    );
+
+    for (file_id, file_info) in &payload.files {
+        let token = Uuid::new_v4().to_string();
+        println!("  - {} ({} bytes)", file_info.file_name, file_info.size);
+        file_tokens.insert(file_id.clone(), token.clone());
+        pending_files.insert(
+            file_id.clone(),
+            PendingFile {
+                file_name: file_info.file_name.clone(),
+                token,
+                size: file_info.size,
+                received: false,
+            },
+        );
+    }
+
+    println!("  Auto-accepting transfer...");
+
+    state.sessions.lock().await.insert(
+        session_id.clone(),
+        SessionState {
+            files: pending_files,
+            created_at: Instant::now(),
+        },
+    );
+
+    Ok(Json(PrepareUploadResponseBody {
+        session_id,
+        files: file_tokens,
+    }))
+}
+
+async fn handle_upload(
+    State(state): State<AppState>,
+    Query(params): Query<UploadParams>,
+    body: Body,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let (file_name, expected_size) = {
+        let sessions = state.sessions.lock().await;
+        let session = sessions
+            .get(&params.session_id)
+            .ok_or((StatusCode::NOT_FOUND, "Unknown session".to_string()))?;
+
+        let pending = session
+            .files
+            .get(&params.file_id)
+            .ok_or((StatusCode::NOT_FOUND, "Unknown file ID".to_string()))?;
+
+        if pending.token != params.token {
+            return Err((StatusCode::FORBIDDEN, "Invalid token".to_string()));
+        }
+
+        if pending.received {
+            return Err((StatusCode::CONFLICT, "File already received".to_string()));
+        }
+
+        (pending.file_name.clone(), pending.size)
+    };
+    // Lock is dropped here before writing to disk
+
+    // Sanitize file name to prevent path traversal
+    let safe_name = PathBuf::from(&file_name)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| format!("file_{}", params.file_id));
+
+    // Choose final destination with collision avoidance
+    let mut save_path = state.save_dir.join(&safe_name);
+    if save_path.exists() {
+        let stem = save_path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let ext = save_path
+            .extension()
+            .map(|e| format!(".{}", e.to_string_lossy()))
+            .unwrap_or_default();
+        let mut i = 1;
+        loop {
+            let candidate = state.save_dir.join(format!("{stem} ({i}){ext}"));
+            if !candidate.exists() {
+                save_path = candidate;
+                break;
+            }
+            i += 1;
+        }
+    }
+
+    // B4: Write to a unique temp file first, then atomically rename
+    let temp_path = state.save_dir.join(format!(".localsend_tmp_{}", Uuid::new_v4()));
+
+    // Stream body to disk, show progress bar for files >= 1 MB
+    const PROGRESS_THRESHOLD: u64 = 1024 * 1024;
+    let show_progress = expected_size >= PROGRESS_THRESHOLD;
+
+    let pb = if show_progress {
+        let pb = ProgressBar::new(expected_size);
+        pb.set_style(
+            ProgressStyle::default_bar()
+                .template("  {spinner:.green} [{bar:30.cyan/dim}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})")
+                .unwrap()
+                .progress_chars("=> "),
+        );
+        Some(pb)
+    } else {
+        None
+    };
+
+    let cleanup_temp = |temp: &std::path::Path| {
+        let _ = std::fs::remove_file(temp);
+    };
+
+    let mut file = tokio::fs::File::create(&temp_path)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Create file failed: {e}")))?;
+
+    let mut stream = body.into_data_stream();
+    let mut total_written: u64 = 0;
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| {
+            if let Some(pb) = &pb { pb.abandon(); }
+            cleanup_temp(&temp_path);
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("Stream error: {e}"))
+        })?;
+
+        // B2: Cap reads at expected_size
+        let remaining = expected_size.saturating_sub(total_written);
+        if remaining == 0 {
+            if let Some(pb) = &pb { pb.abandon(); }
+            cleanup_temp(&temp_path);
+            return Err((StatusCode::BAD_REQUEST, "Body exceeds declared size".to_string()));
+        }
+        let write_len = (chunk.len() as u64).min(remaining) as usize;
+
+        file.write_all(&chunk[..write_len]).await.map_err(|e| {
+            if let Some(pb) = &pb { pb.abandon(); }
+            cleanup_temp(&temp_path);
+            (StatusCode::INTERNAL_SERVER_ERROR, format!("Write failed: {e}"))
+        })?;
+        total_written += write_len as u64;
+        if let Some(pb) = &pb { pb.set_position(total_written); }
+
+        // If chunk was truncated, the sender is sending more than declared
+        if write_len < chunk.len() {
+            if let Some(pb) = &pb { pb.abandon(); }
+            cleanup_temp(&temp_path);
+            return Err((StatusCode::BAD_REQUEST, "Body exceeds declared size".to_string()));
+        }
+    }
+
+    file.flush().await.map_err(|e| {
+        if let Some(pb) = &pb { pb.abandon(); }
+        cleanup_temp(&temp_path);
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("Flush failed: {e}"))
+    })?;
+    drop(file);
+
+    // B2: Reject if total_written != expected_size
+    if total_written != expected_size {
+        if let Some(pb) = &pb { pb.abandon(); }
+        cleanup_temp(&temp_path);
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Size mismatch: expected {expected_size}, got {total_written}"),
+        ));
+    }
+
+    // B4: Atomically rename temp file to final destination
+    if let Err(e) = tokio::fs::rename(&temp_path, &save_path).await {
+        cleanup_temp(&temp_path);
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("Rename failed: {e}")));
+    }
+
+    if let Some(pb) = pb { pb.finish_and_clear(); }
+    println!(
+        "  Saved: {} -> {} ({})",
+        file_name,
+        save_path.display(),
+        format_size(total_written)
+    );
+
+    // B1: Only mark as received AFTER successful write + rename
+    let mut sessions = state.sessions.lock().await;
+    if let Some(session) = sessions.get_mut(&params.session_id) {
+        if let Some(pending) = session.files.get_mut(&params.file_id) {
+            pending.received = true;
+        }
+
+        let all_done = session.files.values().all(|f| f.received);
+        if all_done {
+            println!("  Session complete. All files received.");
+            sessions.remove(&params.session_id);
+        }
+    }
+
+    Ok(StatusCode::OK)
+}
+
+async fn handle_register(
+    State(_state): State<AppState>,
+    Json(_payload): Json<DeviceInfo>,
+) -> StatusCode {
+    // Accept device registration; we don't need to track registered devices
+    StatusCode::OK
+}
+
+fn format_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    const GB: u64 = 1024 * MB;
+    if bytes >= GB {
+        format!("{:.1} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn generate_self_signed_cert() -> (Vec<u8>, Vec<u8>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localsend".to_string()])
+        .expect("Failed to generate certificate");
+    let cert_der = cert.cert.der().to_vec();
+    let key_der = cert.key_pair.serialize_der();
+    (cert_der, key_der)
+}
+
+async fn announce_multicast_loop(fp: String, port: u16) {
+    let announcement = MulticastAnnouncement {
+        alias: DEVICE_ALIAS.to_string(),
+        version: PROTOCOL_VERSION.to_string(),
+        device_model: Some("CLI".to_string()),
+        device_type: Some(DEVICE_TYPE.to_string()),
+        fingerprint: fp,
+        port,
+        protocol: "https".to_string(),
+        download: false,
+        announce: true,
+    };
+
+    let data = match serde_json::to_vec(&announcement) {
+        Ok(d) => d,
+        Err(_) => return,
+    };
+
+    let dest = SocketAddrV4::new(MULTICAST_GROUP, DEFAULT_PORT);
+
+    loop {
+        if let Ok(socket) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
+            socket.set_multicast_ttl_v4(2).ok();
+            let _ = socket.send_to(&data, &dest.into());
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+async fn receive_files(dir: PathBuf, port: u16) -> Result<(), String> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .map_err(|_| "Failed to install crypto provider".to_string())?;
+
+    let dir = std::fs::canonicalize(&dir).map_err(|e| format!("Invalid directory: {e}"))?;
+    if !dir.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+
+    // Generate self-signed TLS cert and derive fingerprint from it (Follow-up 2)
+    let (cert_der, key_der) = generate_self_signed_cert();
+    let fp = fingerprint_from_cert(&cert_der);
+
+    let sessions = Arc::new(Mutex::new(HashMap::new()));
+    let state = AppState {
+        fingerprint: fp.clone(),
+        save_dir: dir.clone(),
+        port,
+        sessions: sessions.clone(),
+    };
+
+    let app = Router::new()
+        .route("/api/localsend/v2/info", get(handle_info))
+        .route(
+            "/api/localsend/v2/prepare-upload",
+            post(handle_prepare_upload),
+        )
+        .route("/api/localsend/v2/upload", post(handle_upload))
+        .route("/api/localsend/v2/register", post(handle_register))
+        .with_state(state);
+
+    let rustls_config = axum_server::tls_rustls::RustlsConfig::from_der(
+        vec![cert_der],
+        key_der,
+    )
+    .await
+    .map_err(|e| format!("TLS config error: {e}"))?;
+
+    // Start multicast announcements
+    tokio::spawn(announce_multicast_loop(fp.clone(), port));
+
+    // Listen on multicast for incoming announcements (respond to discovery) - B3
+    tokio::spawn(respond_to_multicast(fp, port));
+
+    // Follow-up 1: Spawn session cleanup task
+    tokio::spawn(cleanup_stale_sessions(sessions));
+
+    let local_ips = get_local_ips();
+    println!("Receiving files into: {}", dir.display());
+    println!("Listening on:");
+    for ip in &local_ips {
+        println!("  https://{}:{}", ip, port);
+    }
+    println!("Press Ctrl+C to stop.\n");
+
+    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+    axum_server::bind_rustls(addr, rustls_config)
+        .serve(app.into_make_service())
+        .await
+        .map_err(|e| format!("Server error: {e}"))
+}
+
+async fn respond_to_multicast(fp: String, port: u16) {
+    let socket = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+
+    socket.set_reuse_address(true).ok();
+    #[cfg(unix)]
+    socket.set_reuse_port(true).ok();
+
+    // B3: Always bind to DEFAULT_PORT (53317), not the user-selected port
+    let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DEFAULT_PORT);
+    if socket.bind(&bind_addr.into()).is_err() {
+        return;
+    }
+    if socket
+        .join_multicast_v4(&MULTICAST_GROUP, &Ipv4Addr::UNSPECIFIED)
+        .is_err()
+    {
+        return;
+    }
+    socket
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .ok();
+
+    // Our reply announcement
+    let reply = MulticastAnnouncement {
+        alias: DEVICE_ALIAS.to_string(),
+        version: PROTOCOL_VERSION.to_string(),
+        device_model: Some("CLI".to_string()),
+        device_type: Some(DEVICE_TYPE.to_string()),
+        fingerprint: fp.clone(),
+        port,
+        protocol: "https".to_string(),
+        download: false,
+        announce: false,
+    };
+    let reply_data = serde_json::to_vec(&reply).unwrap_or_default();
+
+    let mut buf: Vec<MaybeUninit<u8>> = vec![MaybeUninit::uninit(); 4096];
+    loop {
+        match socket.recv_from(buf.as_mut_slice()) {
+            Ok((n, addr)) => {
+                let received: Vec<u8> = buf[..n]
+                    .iter()
+                    .map(|b| unsafe { b.assume_init() })
+                    .collect();
+
+                if let Ok(msg) = serde_json::from_slice::<MulticastAnnouncement>(&received) {
+                    // Skip our own announcements
+                    if msg.fingerprint == fp {
+                        continue;
+                    }
+                    // B3: When receiving an announcement with announce=true, reply
+                    if msg.announce {
+                        if let Some(peer_addr) = addr.as_socket_ipv4() {
+                            let dest = SocketAddrV4::new(*peer_addr.ip(), DEFAULT_PORT);
+                            if let Ok(send_socket) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
+                                let _ = send_socket.send_to(&reply_data, &dest.into());
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {}
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn cleanup_stale_sessions(sessions: Arc<Mutex<HashMap<String, SessionState>>>) {
+    const SESSION_TTL: Duration = Duration::from_secs(300); // 5 minutes
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let mut sessions = sessions.lock().await;
+        let before = sessions.len();
+        sessions.retain(|_, s| s.created_at.elapsed() < SESSION_TTL);
+        let removed = before - sessions.len();
+        if removed > 0 {
+            println!("  Cleaned up {removed} stale session(s).");
+        }
+    }
+}
+
 // --- Main ---
 
 #[tokio::main]
@@ -608,6 +1122,12 @@ async fn main() {
 
             if let Err(e) = send_file(&device, &file).await {
                 eprintln!("  Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Commands::Receive { dir, port } => {
+            if let Err(e) = receive_files(dir, port).await {
+                eprintln!("Error: {e}");
                 std::process::exit(1);
             }
         }
