@@ -11,7 +11,11 @@ echo "=== Windows (x86_64) ==="
 cargo build --release --target x86_64-pc-windows-gnu
 echo "  -> target/x86_64-pc-windows-gnu/release/localsend-cli.exe"
 
-echo "=== Android (aarch64) ==="
+echo "=== Linux (x86_64) ==="
+cargo zigbuild --release --target x86_64-unknown-linux-gnu
+echo "  -> target/x86_64-unknown-linux-gnu/release/localsend-cli"
+
+echo "=== Android/Termux (aarch64) ==="
 if [ -z "$ANDROID_NDK_HOME" ]; then
     echo "  ANDROID_NDK_HOME not set. Install NDK via: sdkmanager --install 'ndk;27.2.12479018'"
     echo "  Then set ANDROID_NDK_HOME to the NDK path and re-run."
@@ -24,4 +28,5 @@ echo ""
 echo "All builds complete!"
 ls -lh target/release/localsend-cli \
        target/x86_64-pc-windows-gnu/release/localsend-cli.exe \
+       target/x86_64-unknown-linux-gnu/release/localsend-cli \
        target/aarch64-linux-android/release/localsend-cli

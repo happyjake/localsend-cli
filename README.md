@@ -2,7 +2,7 @@
 
 A lightweight CLI tool for sending files over LAN using the [LocalSend](https://localsend.org) protocol (v2).
 
-Written in Rust. Cross-compiles to macOS, Windows, and Android.
+Written in Rust. Cross-compiles to macOS, Windows, Linux, and Android (Termux).
 
 ## Features
 
@@ -10,7 +10,8 @@ Written in Rust. Cross-compiles to macOS, Windows, and Android.
 - **File transfer** using the LocalSend HTTP API (prepare-upload + upload)
 - Works with self-signed certificates (like LocalSend uses)
 - Bypasses system proxy for LAN requests
-- Small binary (~2-3 MB)
+- **Receive files** with progress bar and transfer speed
+- Small binary (~5-6 MB)
 
 ## Build
 
@@ -23,13 +24,16 @@ The binary is at `target/release/localsend-cli`.
 ### Cross-compilation
 
 ```bash
-# All platforms (macOS, Windows, Android)
+# All platforms (macOS, Windows, Linux, Android)
 ./build-all.sh
 
 # Windows only
 cargo build --release --target x86_64-pc-windows-gnu
 
-# Android only (requires ANDROID_NDK_HOME)
+# Linux only (requires cargo-zigbuild)
+cargo zigbuild --release --target x86_64-unknown-linux-gnu
+
+# Android/Termux only (requires ANDROID_NDK_HOME)
 cargo ndk -t arm64-v8a build --release
 ```
 
@@ -51,6 +55,16 @@ localsend-cli send photo.jpg
 # Send to a specific device (skip discovery)
 localsend-cli send photo.jpg -T 192.168.1.42
 localsend-cli send photo.jpg -T 192.168.1.42:53317 -p http
+```
+
+### Receive files
+
+```
+# Receive files (save to current directory)
+localsend-cli receive
+
+# Receive into specific directory on custom port
+localsend-cli receive -d ~/Downloads -p 8080
 ```
 
 ## Protocol
