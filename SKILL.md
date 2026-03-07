@@ -1,5 +1,6 @@
 ---
 name: localsend-cli
+license: MIT
 description: >
   Send files over LAN using the LocalSend protocol v2.
   Use when the user wants to transfer files to nearby devices,
