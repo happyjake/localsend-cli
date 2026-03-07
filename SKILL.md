@@ -1,92 +1,81 @@
 ---
 name: localsend-cli
-license: MIT
 description: >
-  Send files over LAN using the LocalSend protocol v2.
-  Use when the user wants to transfer files to nearby devices,
+  Send and receive files over LAN using the LocalSend protocol v2.
+  Use when the user wants to transfer files between nearby devices,
   discover LocalSend-compatible devices on the network,
-  or work with the LocalSend CLI tool.
+  or receive files from phones, tablets, or computers.
+license: MIT
+compatibility: Requires localsend-cli binary. Works on macOS, Linux, Windows, and Android (Termux).
 ---
 
 # localsend-cli
 
-A Rust CLI for file transfer over LAN via the [LocalSend protocol v2](https://github.com/localsend/protocol).
-
-## When to use
-
-- User wants to send a file to a phone, tablet, or computer on the same network
-- User wants to discover LocalSend devices on the LAN
-- User needs help building, cross-compiling, or troubleshooting the tool
+CLI tool for LAN file transfer with any [LocalSend](https://localsend.org)-compatible device.
 
 ## Commands
 
-### Discover devices
+### Discover devices on the network
 
 ```bash
-localsend-cli discover
-localsend-cli discover -t 10   # custom timeout (seconds)
+localsend-cli discover            # 4s default timeout
+localsend-cli discover -t 10      # custom timeout in seconds
 ```
+
+Output: list of devices with alias, IP, port, and device model.
 
 ### Send a file
 
 ```bash
-# Auto-discover, then select device interactively
+# Auto-discover devices, then pick one interactively
 localsend-cli send photo.jpg
 
-# Direct target (skip discovery)
+# Send directly to a known IP (skip discovery)
 localsend-cli send photo.jpg -T 192.168.1.42
+
+# Specify port and protocol
 localsend-cli send photo.jpg -T 192.168.1.42:53317 -p http
 ```
 
-### CLI flags
+### Receive files
 
-| Flag | Short | Description |
-|------|-------|-------------|
-| `--target` | `-T` | Target IP[:port], skips discovery |
-| `--protocol` | `-p` | `http` or `https` (default: `https`) |
-| `--timeout` | `-t` | Discovery timeout in seconds (default: 4) |
+```bash
+# Start receiver, save to current directory
+localsend-cli receive
 
-## Build
+# Save to specific directory, custom port
+localsend-cli receive -d ~/Downloads -p 8080
+```
+
+The receiver announces itself on the network via multicast. Other LocalSend devices
+(phones, desktops, other CLIs) can discover and send files to it.
+Files >= 1 MB show a progress bar with transfer speed.
+
+## Flags reference
+
+| Flag | Short | Applies to | Description |
+|------|-------|------------|-------------|
+| `--target` | `-T` | send | Target IP[:port], skips discovery |
+| `--protocol` | `-p` | send | `http` or `https` (default: `https`) |
+| `--timeout` | `-t` | discover | Discovery timeout in seconds (default: 4) |
+| `--dir` | `-d` | receive | Directory to save received files (default: `.`) |
+| `--port` | `-p` | receive | Port to listen on (default: 53317) |
+
+## Troubleshooting
+
+| Problem | Fix |
+|---------|-----|
+| Port 53317 in use | Close LocalSend desktop app, or use `--port` to pick another port |
+| No devices found | Check firewall allows UDP 53317; tool auto-falls back to subnet HTTP scan |
+| 409 "Blocked by another session" | Restart LocalSend on the receiving device |
+| Timeout on prepare-upload | Enable "Quick Save" on receiver for auto-accept |
+
+## Build from source
 
 ```bash
 cargo build --release
 # Binary: target/release/localsend-cli
-```
 
-### Cross-compile
-
-```bash
-# All platforms
+# Cross-compile all platforms
 ./build-all.sh
-
-# Windows
-cargo build --release --target x86_64-pc-windows-gnu
-
-# Android (requires ANDROID_NDK_HOME)
-cargo ndk -t arm64-v8a build --release
 ```
-
-## Protocol overview
-
-1. **Discovery**: UDP multicast announcement on `224.0.0.167:53317`. Falls back to HTTP subnet scan via `GET /api/localsend/v2/info`.
-2. **Transfer**: Two-step HTTP flow:
-   - `POST /api/localsend/v2/prepare-upload` — send file metadata, wait for receiver to accept
-   - `POST /api/localsend/v2/upload?sessionId=...&fileId=...&token=...` — stream file bytes
-
-## Troubleshooting
-
-| Problem | Cause | Fix |
-|---------|-------|-----|
-| Port 53317 in use | LocalSend desktop running locally | Close LocalSend or rely on SO_REUSEPORT |
-| 409 "Blocked by another session" | Stale session on receiver | Restart LocalSend on the receiving device |
-| Timeout on prepare-upload | Receiver waiting for manual accept | Enable "Quick Save" on receiver for auto-accept |
-| No devices found via multicast | Firewall or network isolation | Tool falls back to HTTP subnet scan automatically |
-| Proxy intercepting LAN requests | System proxy (e.g. Surge) active | Already handled: `no_proxy()` in reqwest client |
-
-## Key implementation details
-
-- Uses `rustls-tls` (pure Rust TLS) for easy cross-compilation — no OpenSSL dependency
-- Accepts self-signed certificates (`danger_accept_invalid_certs`)
-- Bypasses system proxy for LAN requests (`no_proxy()`)
-- Multicast uses `socket2` with `SO_REUSEPORT` for coexistence with running LocalSend
-- HTTP scan runs 50 concurrent probes via tokio semaphore
