@@ -1077,11 +1077,33 @@ async fn main() {
 
             let device = if let Some(target) = target {
                 let parts: Vec<&str> = target.split(':').collect();
-                let ip = parts[0].to_string();
+                let host = parts[0];
                 let port = parts
                     .get(1)
                     .and_then(|p| p.parse().ok())
                     .unwrap_or(DEFAULT_PORT);
+                // Resolve hostname to IP if it's not already an IP address
+                let ip = if host.parse::<std::net::IpAddr>().is_ok() {
+                    host.to_string()
+                } else {
+                    match tokio::net::lookup_host(format!("{host}:{port}")).await {
+                        Ok(mut addrs) => match addrs.next() {
+                            Some(addr) => {
+                                let resolved = addr.ip().to_string();
+                                eprintln!("  Resolved {host} → {resolved}");
+                                resolved
+                            }
+                            None => {
+                                eprintln!("Error: could not resolve hostname: {host}");
+                                std::process::exit(1);
+                            }
+                        },
+                        Err(e) => {
+                            eprintln!("Error: could not resolve hostname '{host}': {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                };
                 Device {
                     ip: ip.clone(),
                     port,
